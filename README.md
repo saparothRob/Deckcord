@@ -22,6 +22,7 @@ running SteamOS or Bazzite.**
 - **Text channels** in their own section, with a simple reader and message box.
 - **Voice settings**: push to talk (R5), always-send mic, noise suppression, echo cancellation, and a
   **mic test** with a live level bar that also tells you whether Discord hears you.
+- **DualSense mute button** toggles Discord mute (USB or Bluetooth).
 - Long names scroll when highlighted, and the menu keeps your call controls in view.
 - **Reliability**: survives Steam not being ready at boot, retries the mic until a Bluetooth headset is
   connected, and re-attaches the mic if Discord joins a call without it.

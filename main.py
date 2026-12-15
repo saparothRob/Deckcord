@@ -88,6 +88,59 @@ class Plugin:
     last_ws: WebSocketResponse = None
 
     @classmethod
+    async def _mute_button_loop(cls):
+        """DualSense / DualSense Edge mic-mute button -> Discord mute (USB and Bluetooth)."""
+        import os, glob, asyncio
+        loop = asyncio.get_running_loop()
+        while True:
+            path = None
+            for h in glob.glob("/sys/class/hidraw/hidraw*"):
+                try:
+                    if "DualSense" in open(h + "/device/uevent").read():
+                        path = "/dev/" + os.path.basename(h); break
+                except Exception:
+                    pass
+            if not path:
+                await asyncio.sleep(3); continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except Exception as e:
+                logger.warning(f"mute button: cannot open {path}: {e!r}")
+                await asyncio.sleep(5); continue
+            logger.info(f"mute button: watching {path}")
+            q = asyncio.Queue()
+            def readable():
+                try:
+                    q.put_nowait(os.read(fd, 128))
+                except BlockingIOError:
+                    pass
+                except OSError:
+                    q.put_nowait(None)
+            loop.add_reader(fd, readable)
+            was = False
+            try:
+                while True:
+                    r = await q.get()
+                    if not r:
+                        break
+                    i = 10 if r[0] == 0x01 else 11 if r[0] == 0x31 else None
+                    if i is None or len(r) <= i:
+                        continue
+                    down = bool(r[i] & 0x04)
+                    if down and not was:
+                        try:
+                            await cls.evt_handler.toggle_mute(act=True)
+                            logger.info("mute button: toggled Discord mute")
+                        except Exception as e:
+                            logger.warning(f"mute button: toggle failed: {e!r}")
+                    was = down
+            finally:
+                loop.remove_reader(fd)
+                os.close(fd)
+            logger.info("mute button: controller disconnected")
+            await asyncio.sleep(2)
+
+    @classmethod
     async def _main(cls):
         logger.info("Starting Deckcord backend")
         while True:  # bc250: Steam may not be ready yet at boot; retry instead of dying
@@ -98,6 +151,7 @@ class Plugin:
                 logger.warning(f"initialize failed ({e!r}); retrying in 3 s")
                 await __import__("asyncio").sleep(3)
         logger.info("Discord initialized")
+        create_task(cls._mute_button_loop())
 
         cls.server.add_routes(
             [

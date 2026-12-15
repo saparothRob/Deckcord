@@ -1,65 +1,73 @@
-//Credit: https://github.com/jessebofill/DeckWebBrowser
-
-import { afterPatch, Dropdown, findInReactTree, FooterLegendProps, getReactRoot } from "@decky/ui"
-import { FC, ReactElement, ReactNode } from "react"
+import { afterPatch, findInReactTree, getReactRoot } from "@decky/ui"
+import { FC, useEffect, useState } from "react"
 import { FaDiscord } from "react-icons/fa"
+import { DiscordPanel } from "../components/DiscordPanel"
 
-interface MainMenuItemPropsBase {
-    route: string
-    label: ReactNode
-    onFocus: () => void
-    icon?: ReactElement
-    onActivate?: () => void
+let inlineOpen = false
+const listeners = new Set<(v: boolean) => void>()
+const setInline = (v: boolean) => { inlineOpen = v; listeners.forEach((l) => l(v)) }
+const useInline = () => {
+    const [v, setV] = useState(inlineOpen)
+    useEffect(() => { listeners.add(setV); return () => { listeners.delete(setV) } }, [])
+    return v
 }
 
-type MainMenuItemProps = MainMenuItemPropsBase & FooterLegendProps;
-
 const getReactTree = () => getReactRoot(document.getElementById('root') as any)
+
+let innerItemComponent: FC<any> | null = null
+const findInnerItemComponent = () => {
+    if (innerItemComponent) return innerItemComponent
+    const nav = findInReactTree(getReactTree(), (n: any) => n?.memoizedProps?.navID == 'MainNavMenuContainer')
+    let found: any = null
+    const walk = (f: any, d: number) => {
+        if (!f || d > 45 || found) return
+        const p = f.memoizedProps
+        if (p && p.route && p.label && f.child?.memoizedProps?.action) { found = f.child.type; return }
+        walk(f.child, d + 1); walk(f.sibling, d)
+    }
+    walk(nav?.return, 0)
+    innerItemComponent = found
+    return found
+}
+
+const DiscordMenuItem: FC<{ fallback: FC<any> }> = ({ fallback: Fallback }) => {
+    const Inner = findInnerItemComponent()
+    if (Inner) return <Inner label="Discord" icon={<FaDiscord />} action={() => setInline(true)} active={false} />
+    return <Fallback route="/deckcord" label="Discord" icon={<FaDiscord />} />
+}
+
+const MenuSwitch: FC<{ items: any[] }> = ({ items }) => {
+    const open = useInline()
+    if (open) return <div style={{ width: "100%", padding: "0 4px", boxSizing: "border-box" }}><DiscordPanel autoFocus onExit={() => setInline(false)} /></div>
+    return <>{items}</>
+}
+
+export const closeInlineDiscord = () => setInline(false)
 
 export const patchMenu = () => {
     const menuNode = findInReactTree(getReactTree(), (node: { memoizedProps: { navID: string } }) => node?.memoizedProps?.navID == 'MainNavMenuContainer')
     if (!menuNode || !menuNode.return?.type) {
-        console.log('Failed to find main menu root node.')
+        console.log('Deckcord: failed to find main menu root node.')
         return () => { }
     }
     const orig = menuNode.return.type
     let patchedInnerMenu: any
     const menuWrapper = (props: any) => {
         const ret = orig(props)
-        if (!ret?.props?.children?.props?.children?.[0]?.type) {
-            console.log('The main menu element could not be found at the expected location. Valve may have changed it.')
-            return ret
-        }
+        if (!ret?.props?.children?.props?.children?.[0]?.type) return ret
         if (patchedInnerMenu) {
             ret.props.children.props.children[0].type = patchedInnerMenu
         } else {
             afterPatch(ret.props.children.props.children[0], 'type', (_: any, ret: any) => {
-                const isMenuItemElt = (e: any) => e.props?.label && e.props.onFocus && e.props.route && e.type?.toString;
-                const menuItems = findInReactTree(ret, (node: any[]) => Array.isArray(node) && node.some(isMenuItemElt)) as Array<any>;
-
-                if (!menuItems) {
-                    console.log('Could not find menu items to patch.')
-                    return ret
-                }
-
-                const itemIndexes = getMenuItemIndexes(menuItems);
-                const menuItem = menuItems.find(isMenuItemElt) as { props: MainMenuItemProps, type: () => ReactElement };
-
-                const newItem =
-                    <MenuItemWrapper
-                        key={'deckcord'}
-                        route={'/discord'}
-                        label='Discord'
-                        onFocus={menuItem.props.onFocus}
-                        useIconAsProp={!!menuItem.props.icon}
-                        MenuItemComponent={menuItem.type}
-                    />
-
-                const browserPosition = Number.parseInt(localStorage.getItem("DECKCORD_MENU_POSITION") || "3" as string);
-
-                if (browserPosition === 9) menuItems.splice(itemIndexes[itemIndexes.length - 1] + 1, 0, newItem)
-                else menuItems.splice(itemIndexes[browserPosition - 1], 0, newItem)
-
+                const isMenuItemElt = (e: any) => e?.props?.label && e.props.route && e.type?.toString
+                const menuItems = findInReactTree(ret, (node: any[]) => Array.isArray(node) && node.some(isMenuItemElt)) as Array<any>
+                if (!menuItems || menuItems.some((e: any) => e?.key === 'deckcord-switch')) return ret
+                const first = menuItems.find(isMenuItemElt)
+                const libraryIdx = menuItems.findIndex((e: any) => e?.props?.route === '/library')
+                const all = [...menuItems]
+                all.splice(libraryIdx >= 0 ? libraryIdx + 1 : 2, 0, <DiscordMenuItem key="deckcord" fallback={first.type} />)
+                menuItems.length = 0
+                menuItems.push(<MenuSwitch key="deckcord-switch" items={all} />)
                 return ret
             })
             patchedInnerMenu = ret.props.children.props.children[0].type
@@ -67,54 +75,10 @@ export const patchMenu = () => {
         return ret
     }
     menuNode.return.type = menuWrapper
-    if (menuNode.return.alternate) {
-        menuNode.return.alternate.type = menuNode.return.type;
-    }
+    if (menuNode.return.alternate) menuNode.return.alternate.type = menuNode.return.type
 
     return () => {
         menuNode.return.type = orig
-        menuNode.return.alternate.type = menuNode.return.type;
+        if (menuNode.return.alternate) menuNode.return.alternate.type = orig
     }
-}
-
-function getMenuItemIndexes(items: any[]) {
-    return items.flatMap((item, index) => (item && item.$$typeof && item.type !== 'div') ? index : [])
-}
-
-interface MenuItemWrapperProps extends MainMenuItemProps {
-    MenuItemComponent: FC<MainMenuItemProps>;
-    useIconAsProp: boolean;
-}
-
-const MenuItemWrapper: FC<MenuItemWrapperProps> = ({ MenuItemComponent, label, useIconAsProp, ...props }) => {
-
-    const choosePosition: any = new (Dropdown as any)({
-        rgOptions: [
-            { label: '1', data: 1 },
-            { label: '2', data: 2 },
-            { label: '3', data: 3 },
-            { label: '4', data: 4 },
-            { label: '5', data: 5 },
-            { label: '6', data: 6 },
-            { label: '7', data: 7 },
-            { label: '8', data: 8 },
-            { label: '9', data: 9 },
-        ],
-        selectedOption: 1,
-        onChange: (data: any) => {
-            localStorage.setItem("DECKCORD_MENU_POSITION", data.data);
-            patchMenu();
-        }
-    });
-
-    (props as any)[useIconAsProp ? 'icon' : 'children'] = <FaDiscord />;
-
-    return (
-        <MenuItemComponent
-            {...props}
-            label={'Discord'}
-            onSecondaryActionDescription={"Change Position"}
-            onSecondaryButton={(_) => choosePosition.ShowMenu()}
-        />
-    )
 }

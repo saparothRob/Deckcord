@@ -90,7 +90,13 @@ class Plugin:
     @classmethod
     async def _main(cls):
         logger.info("Starting Deckcord backend")
-        await initialize()
+        while True:  # bc250: Steam may not be ready yet at boot; retry instead of dying
+            try:
+                await initialize()
+                break
+            except Exception as e:
+                logger.warning(f"initialize failed ({e!r}); retrying in 3 s")
+                await __import__("asyncio").sleep(3)
         logger.info("Discord initialized")
 
         cls.server.add_routes(
@@ -105,7 +111,7 @@ class Plugin:
         cls.runner = AppRunner(cls.server, access_log=None)
         await cls.runner.setup()
         logger.info("Starting server.")
-        await TCPSite(cls.runner, "0.0.0.0", 65123).start()
+        await TCPSite(cls.runner, "127.0.0.1", 65123).start()
 
         cls.shared_js_tab = await get_tab("SharedJSContext")
         await cls.shared_js_tab.open_websocket()
@@ -219,6 +225,38 @@ class Plugin:
     @classmethod
     async def get_screen_bounds(cls):
         return await cls.evt_handler.api.get_screen_bounds()
+
+    @classmethod
+    async def lite_guilds(cls):
+        return await cls.evt_handler.api.lite("$lite_guilds")
+
+    @classmethod
+    async def lite_channels(cls, guild_id):
+        return await cls.evt_handler.api.lite("$lite_channels", guild_id)
+
+    @classmethod
+    async def lite_voice(cls):
+        return await cls.evt_handler.api.lite("$lite_voice")
+
+    @classmethod
+    async def lite_join(cls, channel_id):
+        return await cls.evt_handler.api.lite("$lite_join", channel_id)
+
+    @classmethod
+    async def lite_messages(cls, channel_id):
+        return await cls.evt_handler.api.lite("$lite_messages", channel_id)
+
+    @classmethod
+    async def lite_send(cls, channel_id, content):
+        return await cls.evt_handler.api.lite("$lite_send", channel_id, content=content)
+
+    @classmethod
+    async def lite_settings(cls):
+        return await cls.evt_handler.api.lite("$lite_settings")
+
+    @classmethod
+    async def lite_setting(cls, name, value):
+        return await cls.evt_handler.api.lite("$lite_setting", name, value=value)
 
     @classmethod
     async def go_live(cls):

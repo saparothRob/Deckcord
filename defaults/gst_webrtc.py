@@ -154,7 +154,7 @@ class WebRTCServer:
 
 def main():
     app = WebRTCServer()
-    web.run_app(app.app, port=65124, loop=app.loop)
+    web.run_app(app.app, host="127.0.0.1", port=65124, loop=app.loop)
 
 
 if __name__ == "__main__":

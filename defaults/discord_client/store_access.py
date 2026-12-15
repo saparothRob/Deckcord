@@ -85,3 +85,6 @@ class StoreAccess:
 
     async def get_screen_bounds(self):
         return await self._store_access_request("$get_screen_bounds")
+
+    async def lite(self, command, id="", **kwargs):
+        return await self._store_access_request(command, id, **kwargs)

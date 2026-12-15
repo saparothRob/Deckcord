@@ -9,8 +9,10 @@ import {
 } from "@decky/ui";
 import { FaDiscord } from "react-icons/fa";
 
-import { patchMenu } from "./patches/menuPatch";
+import { patchMenu, closeInlineDiscord } from "./patches/menuPatch";
 import { DiscordTab } from "./components/DiscordTab";
+import { DiscordPanel } from "./components/DiscordPanel";
+import { OpenPanelRoute } from "./components/OpenPanelRoute";
 import {
   useDeckcordState,
   isLoaded,
@@ -73,63 +75,14 @@ const Content = () => {
           from the Steam Menu and login.
         </h3>
         <h4>If you did not logout, just wait for a few seconds.</h4>
+        <OpenDiscordButton />
       </div>
     );
   } else {
     return (
-      <PanelSection>
-        <div style={{ marginBottom: "12px" }}>
-          <PanelSectionRow>
-            <OpenDiscordButton />
-          </PanelSectionRow>
-        </div>
-        <div style={{ marginBottom: "12px" }}>
-          <PanelSectionRow>
-            <Focusable style={{ display: "flex", justifyContent: "center" }}>
-              <MuteButton />
-              <DeafenButton />
-              <DisconnectButton />
-            </Focusable>
-          </PanelSectionRow>
-        </div>
-        <div style={{ marginBottom: "12px" }}>
-          <PanelSectionRow>
-            <div style={{ display: "flex", justifyContent: "center" }}>
-              <PushToTalkButton />
-            </div>
-          </PanelSectionRow>
-        </div>
-        <hr></hr>
-        <div style={{ marginBottom: "12px" }}>
-          <PanelSectionRow>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-              <img
-                src={
-                  "https://cdn.discordapp.com/avatars/" +
-                  state?.me?.id +
-                  "/" +
-                  state?.me?.avatar +
-                  ".webp"
-                }
-                width={32}
-                height={32}
-                style={{ display: "block", borderRadius: "50%" }}
-              />
-              {state?.me?.username}
-            </span>
-          </PanelSectionRow>
-        </div>
-        <div style={{ marginBottom: "12px" }}>
-          <PanelSectionRow>
-            <VoiceChatChannel />
-            <VoiceChatMembers />
-          </PanelSectionRow>
-        </div>
-        <hr></hr>
-        <PanelSectionRow>
-          <UploadScreenshot />
-        </PanelSectionRow>
-      </PanelSection>
+      <div>
+        <DiscordPanel />
+      </div>
     );
   }
 };
@@ -153,14 +106,20 @@ export default definePlugin(() => {
       if (peerConnection) peerConnection.close();
       peerConnection = new RTCPeerConnection();
       window.DECKCORD.MIC_PEER_CONNECTION = peerConnection;
-      const localStream = await navigator.mediaDevices.getUserMedia({
-        video: false,
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false
-        },
-      });
+      // The mic may not exist yet at boot (e.g. Bluetooth headset still connecting): keep trying.
+      let localStream: MediaStream;
+      for (;;) {
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            video: false,
+            audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+          });
+          break;
+        } catch (e) {
+          console.error("Deckcord: mic not ready, retrying", e);
+          await DFL.sleep(2000);
+        }
+      }
       localStream.getTracks().forEach((track) => {
         peerConnection.addTrack(track, localStream);
       });
@@ -189,6 +148,10 @@ export default definePlugin(() => {
       setPlaying();
     }).unregister;
   const unpatchMenu = patchMenu();
+  const closeTimer = setInterval(() => {
+    const ms = (Router as any).WindowStore?.GamepadUIMainWindowInstance?.MenuStore;
+    if (ms && ms.m_eOpenSideMenu !== 1) closeInlineDiscord();
+  }, 700);
 
   const setPlaying = () => {
     const app = Router.MainRunningApp;
@@ -222,13 +185,18 @@ export default definePlugin(() => {
   routerHook.addRoute("/discord", () => {
     return <DiscordTab />;
   });
+  routerHook.addRoute("/deckcord", () => {
+    return <OpenPanelRoute />;
+  });
 
   return {
-    title: <div className={staticClasses.Title}>Deckcord</div>,
+    title: <div className={staticClasses.Title}>Discord</div>,
     content: <Content />,
     icon: <FaDiscord />,
     onDismount() {
       unpatchMenu();
+      clearInterval(closeTimer);
+      routerHook.removeRoute("/deckcord");
       removeEventListener("webrtc", webrtcEventListener);
       try {
         appLifetimeUnregister();

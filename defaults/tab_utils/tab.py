@@ -24,8 +24,9 @@ async def create_discord_tab():
                         window.DISCORD_TAB = undefined;
                     }
                     window.DISCORD_TAB = window.DFL.Router.WindowStore.GamepadUIMainWindowInstance.CreateBrowserView("discord");
-                    window.DISCORD_TAB.WIDTH = 860;
-                    window.DISCORD_TAB.HEIGHT = 495;
+                    const _mw = window.DFL.Router.WindowStore.GamepadUIMainWindowInstance.BrowserWindow;
+                    window.DISCORD_TAB.WIDTH = (_mw && _mw.innerWidth) || 860;
+                    window.DISCORD_TAB.HEIGHT = (_mw && _mw.innerHeight) || 495;
                     window.DISCORD_TAB.m_browserView.SetBounds(0,0, window.DISCORD_TAB.WIDTH, window.DISCORD_TAB.HEIGHT);
                     window.DISCORD_TAB.m_browserView.LoadURL("data:text/plain,to_be_discord");
                         

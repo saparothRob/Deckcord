@@ -5,6 +5,22 @@ window.Vencord.Plugins.plugins.Deckcord = {
     required: true,
     startAt: "DOMContentLoaded",
     async start() {
+        // bc250: Discord sometimes joins a call without attaching the mic (it asked before
+        // Deckcord's mic bridge was ready). Re-attach it whenever a live call has no mic track.
+        setInterval(async () => {
+            try {
+                const e = Vencord.Webpack.findStore("MediaEngineStore")?.getMediaEngine();
+                if (!e) return;
+                for (const c of e.connections) {
+                    const at = c.audioTransceiver;
+                    if (c.pc?.connectionState === "connected" && at && !(at.sender.track?.readyState === "live") && !c.__bc250Fixing) {
+                        c.__bc250Fixing = true;
+                        try { await c.input.audio.enable(); console.log("Deckcord: re-attached mic"); }
+                        finally { setTimeout(() => c.__bc250Fixing = false, 3000); }
+                    }
+                }
+            } catch (err) { console.error("Deckcord mic watcher", err); }
+        }, 1500);
         window.old_enumerate_devices = navigator.mediaDevices.enumerateDevices
         navigator.mediaDevices.enumerateDevices = async () => {
             const devices = await window.old_enumerate_devices();
@@ -202,6 +218,108 @@ window.Vencord.Plugins.plugins.Deckcord = {
                                     if (data.stop) Vencord.Webpack.wreq(799808).default(null, null, null);
                                     else Vencord.Webpack.wreq(799808).default(vc_guild_id, vc_channel_id, "Activity Panel");
                                     return;
+                                case "$lite_guilds": {
+                                    const W = Vencord.Webpack, C = W.Common;
+                                    result = W.findStore("SortedGuildStore").getFlattenedGuildIds().map(id => {
+                                        const g = C.GuildStore.getGuild(id);
+                                        return g ? { id: g.id, name: g.name, icon: g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png?size=96` : null } : null;
+                                    }).filter(Boolean);
+                                    break;
+                                }
+                                case "$lite_channels": {
+                                    // bc250: follow Discord's own category grouping and sort order
+                                    const W = Vencord.Webpack, C = W.Common;
+                                    const all = W.findStore("GuildChannelStore").getChannels(data.id);
+                                    const VS = W.findStore("VoiceStateStore");
+                                    const name = uid => { const u = C.UserStore.getUser(uid); return { id: uid, name: u ? (u.globalName || u.username) : uid, avatar: u && u.avatar ? `https://cdn.discordapp.com/avatars/${uid}/${u.avatar}.png?size=64` : null }; };
+                                    const ord = (a, b) => (a.comparator ?? a.channel.position) - (b.comparator ?? b.channel.position);
+                                    const key = c => c.parent_id || "null";
+                                    const text = (all.SELECTABLE || []).filter(c => c.channel.type === 0 || c.channel.type === 5).sort(ord);
+                                    const vocal = (all.VOCAL || []).sort(ord);
+                                    const cats = (all[4] || []).slice().sort(ord);
+                                    if (!cats.some(c => c.channel.id === "null")) cats.unshift({ channel: { id: "null", name: "" }, comparator: -1 });
+                                    const sections = cats.map(c => ({
+                                        id: c.channel.id,
+                                        name: c.channel.id === "null" ? "" : c.channel.name,
+                                        text: text.filter(x => key(x.channel) === c.channel.id).map(x => ({ id: x.channel.id, name: x.channel.name })),
+                                        voice: vocal.filter(x => key(x.channel) === c.channel.id).map(x => ({ id: x.channel.id, name: x.channel.name, users: Object.values(VS.getVoiceStatesForChannel(x.channel.id) || {}).map(v => name(v.userId)) }))
+                                    })).filter(sec => sec.text.length || sec.voice.length);
+                                    result = { sections, text: sections.flatMap(x => x.text), voice: sections.flatMap(x => x.voice) };
+                                    break;
+                                }
+                                case "$lite_settings": {
+                                    const ms = Vencord.Webpack.findStore("MediaEngineStore");
+                                    const o = ms.getModeOptions();
+                                    result = { noise: !!ms.getNoiseCancellation(), echo: !!ms.getEchoCancellation(), autoSens: !!o.autoThreshold, alwaysOn: !o.autoThreshold && o.threshold <= -99 };
+                                    break;
+                                }
+                                case "$lite_setting": {
+                                    const W = Vencord.Webpack, F = W.Common.FluxDispatcher, ms = W.findStore("MediaEngineStore");
+                                    const v = !!data.value;
+                                    if (data.id === "noise") F.dispatch({ type: "AUDIO_SET_NOISE_CANCELLATION", enabled: v, location: "settings" });
+                                    else if (data.id === "echo") F.dispatch({ type: "AUDIO_SET_ECHO_CANCELLATION", enabled: v, location: "settings" });
+                                    else if (data.id === "alwaysOn") {
+                                        const o = ms.getModeOptions();
+                                        F.dispatch({ type: "AUDIO_SET_MODE", context: "default", mode: ms.getMode(), options: { ...o, autoThreshold: !v, threshold: v ? -100 : -60 } });
+                                    }
+                                    result = { ok: true };
+                                    break;
+                                }
+                                case "$lite_voice": {
+                                    const W = Vencord.Webpack, C = W.Common;
+                                    const sel = W.findStore("SelectedChannelStore").getVoiceChannelId();
+                                    if (!sel) { result = { connected: false }; break; }
+                                    const ch = C.ChannelStore.getChannel(sel);
+                                    const g = ch?.guild_id ? C.GuildStore.getGuild(ch.guild_id) : null;
+                                    const SP = W.findStore("SpeakingStore"), PR = W.findStore("PresenceStore"), GM = W.findStore("GuildMemberStore");
+                                    const me = C.UserStore.getCurrentUser()?.id;
+                                    const states = Object.values(W.findStore("VoiceStateStore").getVoiceStatesForChannel(sel) || {});
+                                    result = {
+                                        connected: true,
+                                        channel: ch?.name || "Call",
+                                        guild: g?.name || "Direct call",
+                                        guild_icon: g?.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png?size=96` : null,
+                                        members: states.map(v => {
+                                            const u = C.UserStore.getUser(v.userId);
+                                            const act = (PR.getActivities(v.userId) || []).find(a => a.type === 0);
+                                            return {
+                                                id: v.userId,
+                                                me: v.userId === me,
+                                                name: (g && GM.getNick(g.id, v.userId)) || u?.globalName || u?.username || "?",
+                                                username: u?.username || "",
+                                                avatar: u?.avatar ? `https://cdn.discordapp.com/avatars/${v.userId}/${u.avatar}.png?size=96` : null,
+                                                muted: !!(v.selfMute || v.mute),
+                                                deafened: !!(v.selfDeaf || v.deaf),
+                                                speaking: !!SP.isSpeaking(v.userId),
+                                                game: act?.name || null
+                                            };
+                                        })
+                                    };
+                                    break;
+                                }
+                                case "$lite_join":
+                                    Vencord.Webpack.findByProps("selectVoiceChannel").selectVoiceChannel(data.id || null);
+                                    result = { ok: true };
+                                    break;
+                                case "$lite_messages": {
+                                    const W = Vencord.Webpack, C = W.Common;
+                                    let msgs = C.MessageStore.getMessages(data.id);
+                                    if (!msgs || !msgs.ready || msgs.length === 0) {
+                                        await W.findByProps("fetchMessages").fetchMessages({ channelId: data.id, limit: 30 });
+                                        msgs = C.MessageStore.getMessages(data.id);
+                                    }
+                                    result = (msgs?._array || msgs?.toArray?.() || []).slice(-30).map(m => ({
+                                        id: m.id,
+                                        author: m.author?.globalName || m.author?.username || "?",
+                                        content: m.content || (m.attachments?.length ? "[attachment]" : m.embeds?.length ? "[embed]" : ""),
+                                        time: new Date(m.timestamp).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+                                    }));
+                                    break;
+                                }
+                                case "$lite_send":
+                                    await Vencord.Webpack.findByProps("sendMessage", "editMessage").sendMessage(data.id, { content: data.content, tts: false, invalidEmojis: [], validNonShortcutEmojis: [] });
+                                    result = { ok: true };
+                                    break;
                                 case "$webrtc":
                                     return
                             }

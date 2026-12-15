@@ -1,4 +1,12 @@
 # Deckcord
+
+> **`ps5-menu` branch (this fork):** Discord lives in Steam's main (PS-button) menu instead of the
+> Decky sidebar: an in-call view with mute/deafen/leave and who's talking, servers and voice channels
+> in Discord's own category order, text channels in their own section, and a voice-settings page
+> (push to talk, always-send mic, noise suppression, echo cancellation, mic test). Also: retries when
+> Steam isn't ready at boot, and re-attaches the mic when Discord joins a call without it.
+> Screenshots and the rest of the setup: [bc250-bazzite-setup](https://github.com/saparothRob/bc250-bazzite-setup).
+
 ## Discord on the Deck, made easy
 
 ## Features

@@ -22,6 +22,15 @@
                 }
             });
         }
+        // Capture server not running / connection dropped before a stream arrived: fail instead of hanging.
+        const fail = (why) => {
+            if (!waitingForMedia) return;
+            waitingForMedia = false;
+            try { peerConnection.close(); } catch (e) { }
+            reject(new Error(why));
+        };
+        ws.onerror = () => fail("Deckcord screen capture server is not reachable");
+        ws.onclose = () => { window.DECKCORD_RTC_STREAM = undefined; fail("Deckcord screen capture server closed the connection"); };
         ws.onmessage = async (event) => {
             const data = JSON.parse(event.data);
             if (data.sdp) {
@@ -42,22 +51,32 @@
             }
         }
 
-        peerConnection.onaddstream = (ev) => {
-            const stream = ev.stream;
-            if (stream.getVideoTracks().length == 0) return;
-
-            window.DECKCORD_RTC_STREAM = stream;
-            for (const track of stream.getTracks()) {
+        // GStreamer's webrtcbin sends video and audio as separate streams: gather both tracks into one
+        // MediaStream (Discord uses the audio track as the stream's sound).
+        const combined = new MediaStream();
+        let finishTimer = null;
+        const finish = () => {
+            if (!waitingForMedia) return;
+            window.DECKCORD_RTC_STREAM = combined;
+            for (const track of combined.getTracks()) {
                 track.stop = () => {
-                    ws.send(JSON.stringify({"stop": ""}));
+                    try { ws.send(JSON.stringify({"stop": ""})); } catch (e) { }
                     peerConnection.close();
                     window.DECKCORD_RTC_STREAM = undefined;
                 }
             }
             waitingForMedia = false;
-            resolve(stream);
-        }
+            resolve(combined);
+        };
+        peerConnection.ontrack = (ev) => {
+            combined.addTrack(ev.track);
+            const hasVideo = combined.getVideoTracks().length > 0, hasAudio = combined.getAudioTracks().length > 0;
+            clearTimeout(finishTimer);
+            if (hasVideo && hasAudio) finish();
+            else if (hasVideo) finishTimer = setTimeout(finish, 1500);
+        };
     });
 
+    window.DECKCORD_GET_DISPLAY_MEDIA = getRTCStream;
     window.navigator.mediaDevices.getDisplayMedia = getRTCStream;
 })();

@@ -135,6 +135,73 @@ window.Vencord.Plugins.plugins.Deckcord = {
             })
         }
 
+        // Discord's stream action creators (start = dispatches STREAM_START, stop = ends the current user's
+        // stream). Module ids change between Discord builds, so find them by source.
+        function deckcordFindStreamActions() {
+            const cached = window.__dcStreamActs;
+            if (cached && (cached.start || Date.now() - cached.t < 60000)) return cached;
+            const W = Vencord.Webpack, acts = { t: Date.now() };
+            for (const id in W.wreq.m) {
+                const src = Function.prototype.toString.call(W.wreq.m[id]);
+                if (!src.includes('type:"STREAM_START",streamType')) continue;
+                let ex; try { ex = W.wreq(id); } catch { continue; }
+                for (const k of Object.keys(ex || {})) {
+                    let f; try { f = ex[k]; } catch { continue; }
+                    if (typeof f !== "function") continue;
+                    const fs = Function.prototype.toString.call(f);
+                    if (fs.includes('type:"STREAM_START"')) acts.start = f;
+                    else if (fs.includes("getCurrentUserActiveStream")) acts.stop = f;
+                }
+                if (acts.start) break;
+            }
+            window.__dcStreamActs = acts;
+            return acts;
+        }
+
+        // Go Live in the current voice channel. Same flow as Discord web: acquire a desktop source
+        // (getDisplayMedia -> Deckcord's gst_webrtc screen capture), then STREAM_START with that source.
+        async function deckcordGoLive(start) {
+            const W = Vencord.Webpack, C = W.Common;
+            try {
+                const acts = deckcordFindStreamActions();
+                if (!start) {
+                    if (acts.stop) acts.stop();
+                    return { ok: true };
+                }
+                const sel = W.findStore("SelectedChannelStore").getVoiceChannelId();
+                if (!sel) return { ok: false, error: "Join a voice channel first" };
+                if (!acts.start) return { ok: false, error: "Discord's Go Live function was not found" };
+                // Vencord/Discord may replace getDisplayMedia after webrtc_client.js ran; put Deckcord's capture back.
+                if (window.DECKCORD_GET_DISPLAY_MEDIA) navigator.mediaDevices.getDisplayMedia = window.DECKCORD_GET_DISPLAY_MEDIA;
+                const engine = W.findStore("MediaEngineStore").getMediaEngine();
+                const sourceId = await Promise.race([
+                    engine.getDesktopSource({ width: 1280, height: 720 }, true),
+                    new Promise((_, rej) => setTimeout(() => rej(new Error("screen capture did not start (timeout)")), 20000))
+                ]);
+                const ch = C.ChannelStore.getChannel(sel);
+                acts.start(ch?.guild_id || null, sel, { pid: null, sourceId, sourceName: null });
+                return { ok: true };
+            } catch (err) {
+                console.error("Deckcord: Go Live failed", err);
+                return { ok: false, error: String(err?.message || err || "Go Live failed") };
+            }
+        }
+
+        // DM / group calls that are ringing for the current user (and that we're not already in).
+        function deckcordIncomingCalls(currentVoiceChannel) {
+            const W = Vencord.Webpack, C = W.Common, me = C.UserStore.getCurrentUser()?.id;
+            const calls = Object.values(W.findStore("CallStore")?.getCalls?.() || {});
+            return calls.filter(c => c && c.channelId !== currentVoiceChannel && (c.ringing || []).includes(me)).map(c => {
+                const ch = C.ChannelStore.getChannel(c.channelId);
+                const rid = ch?.type === 1 ? ch.getRecipientId() : null, u = rid ? C.UserStore.getUser(rid) : null;
+                return {
+                    id: c.channelId,
+                    name: ch?.name || u?.globalName || u?.username || "Group call",
+                    avatar: u?.avatar ? `https://cdn.discordapp.com/avatars/${u.id}/${u.avatar}.png?size=64` : null
+                };
+            });
+        }
+
         let MediaEngineStore, FluxDispatcher;
         console.log("Deckcord: Waiting for FluxDispatcher...");
         Vencord.Webpack.waitFor(["subscribe", "dispatch", "register"], fdm => {
@@ -212,12 +279,67 @@ window.Vencord.Plugins.plugins.Deckcord = {
                                     result = await sendAttachmentToChannel(data.channel_id, data.attachment_b64, "screenshot.jpg");
                                     break;
                                 case "$golive":
-                                    const vc_channel_id = Vencord.Webpack.findStore("SelectedChannelStore").getVoiceChannelId();
-                                    if (!vc_channel_id) return;
-                                    const vc_guild_id = Vencord.Webpack.Common.ChannelStore.getChannel(vc_channel_id).guild_id;
-                                    if (data.stop) Vencord.Webpack.wreq(799808).default(null, null, null);
-                                    else Vencord.Webpack.wreq(799808).default(vc_guild_id, vc_channel_id, "Activity Panel");
+                                    await deckcordGoLive(!data.stop);
                                     return;
+                                case "$lite_golive":
+                                    result = await deckcordGoLive(!!data.value);
+                                    break;
+                                case "$lite_volume": {
+                                    // Per-user (context "default") or stream (context "stream") local volume, 0-200.
+                                    const v = Math.max(0, Math.min(200, Math.round(Number(data.value) || 0)));
+                                    Vencord.Webpack.findByProps("setLocalVolume", "toggleLocalMute").setLocalVolume(data.id, v, data.context === "stream" ? "stream" : "default");
+                                    result = { ok: true, volume: v };
+                                    break;
+                                }
+                                case "$lite_localmute":
+                                    Vencord.Webpack.findByProps("setLocalVolume", "toggleLocalMute").toggleLocalMute(data.id, data.context === "stream" ? "stream" : "default");
+                                    result = { ok: true };
+                                    break;
+                                case "$lite_friends": {
+                                    const W = Vencord.Webpack, C = W.Common;
+                                    const PR = W.findStore("PresenceStore"), RS = W.findStore("RelationshipStore");
+                                    const av = u => u?.avatar ? `https://cdn.discordapp.com/avatars/${u.id}/${u.avatar}.png?size=64` : null;
+                                    const nm = u => u ? (RS.getNickname?.(u.id) || u.globalName || u.username) : "?";
+                                    const rank = { online: 0, streaming: 0, idle: 1, dnd: 2 };
+                                    const friends = (RS.getFriendIDs() || []).map(id => {
+                                        const u = C.UserStore.getUser(id), status = PR.getStatus(id) || "offline";
+                                        const act = (PR.getActivities(id) || []).find(a => a.type === 0 || a.type === 1);
+                                        return { id, name: nm(u), avatar: av(u), status, game: act?.name || null };
+                                    }).filter(f => f.status !== "offline" && f.status !== "invisible")
+                                        .sort((a, b) => (rank[a.status] ?? 3) - (rank[b.status] ?? 3) || (b.game ? 1 : 0) - (a.game ? 1 : 0) || a.name.localeCompare(b.name));
+                                    const dms = C.ChannelStore.getSortedPrivateChannels().filter(c => c.type === 1 || c.type === 3).slice(0, 15).map(c => {
+                                        const rid = c.type === 1 ? c.getRecipientId() : null, u = rid ? C.UserStore.getUser(rid) : null;
+                                        return {
+                                            id: c.id, recipient: rid, group: c.type === 3,
+                                            name: c.name || (u ? nm(u) : (c.recipients || []).map(r => nm(C.UserStore.getUser(r))).join(", ")) || "Group",
+                                            avatar: u ? av(u) : c.icon ? `https://cdn.discordapp.com/channel-icons/${c.id}/${c.icon}.png?size=64` : null
+                                        };
+                                    });
+                                    result = { friends, dms };
+                                    break;
+                                }
+                                case "$lite_dm": {
+                                    // DM channel id for a user (creates the DM channel if it doesn't exist yet; sends nothing).
+                                    const W = Vencord.Webpack, C = W.Common;
+                                    const id = C.ChannelStore.getDMFromUserId(data.id) || await W.findByProps("ensurePrivateChannel").ensurePrivateChannel(data.id);
+                                    result = { id };
+                                    break;
+                                }
+                                case "$lite_call": {
+                                    // Start a call in a DM / group DM and ring the other side.
+                                    const ch = Vencord.Webpack.Common.ChannelStore.getChannel(data.id);
+                                    if (!ch) { result = { ok: false }; break; }
+                                    Vencord.Webpack.findByProps("stopRinging", "ring", "call").call(ch.id, false, true, ch.type === 1 ? ch.getRecipientId() : null);
+                                    result = { ok: true };
+                                    break;
+                                }
+                                case "$lite_answer": {
+                                    const W = Vencord.Webpack;
+                                    if (data.value) W.findByProps("selectVoiceChannel").selectVoiceChannel(data.id);
+                                    else W.findByProps("stopRinging", "ring", "call").stopRinging(data.id);
+                                    result = { ok: true };
+                                    break;
+                                }
                                 case "$lite_guilds": {
                                     const W = Vencord.Webpack, C = W.Common;
                                     result = W.findStore("SortedGuildStore").getFlattenedGuildIds().map(id => {
@@ -268,13 +390,23 @@ window.Vencord.Plugins.plugins.Deckcord = {
                                 case "$lite_voice": {
                                     const W = Vencord.Webpack, C = W.Common;
                                     const sel = W.findStore("SelectedChannelStore").getVoiceChannelId();
-                                    if (!sel) { result = { connected: false }; break; }
+                                    const incoming = deckcordIncomingCalls(sel);
+                                    if (!sel) { result = { connected: false, incoming }; break; }
+                                    const ME = W.findStore("MediaEngineStore");
                                     const ch = C.ChannelStore.getChannel(sel);
                                     const g = ch?.guild_id ? C.GuildStore.getGuild(ch.guild_id) : null;
                                     const SP = W.findStore("SpeakingStore"), PR = W.findStore("PresenceStore"), GM = W.findStore("GuildMemberStore");
                                     const me = C.UserStore.getCurrentUser()?.id;
                                     const states = Object.values(W.findStore("VoiceStateStore").getVoiceStatesForChannel(sel) || {});
+                                    const AS = W.findStore("ApplicationStreamingStore");
+                                    const watching = (AS.getAllActiveStreams() || []).filter(x => x.ownerId !== me).map(x => x.ownerId);
+                                    const uname = uid => { const u = C.UserStore.getUser(uid); return (g && GM.getNick(g.id, uid)) || u?.globalName || u?.username || "?"; };
                                     result = {
+                                        watching,
+                                        streams: watching.map(uid => ({ id: uid, name: uname(uid), volume: ME.getLocalVolume(uid, "stream"), muted: !!ME.isLocalMute(uid, "stream") })),
+                                        selfLive: !!AS.getCurrentUserActiveStream(),
+                                        canGoLive: !!deckcordFindStreamActions().start,
+                                        incoming,
                                         connected: true,
                                         channel: ch?.name || "Call",
                                         guild: g?.name || "Direct call",
@@ -291,10 +423,70 @@ window.Vencord.Plugins.plugins.Deckcord = {
                                                 muted: !!(v.selfMute || v.mute),
                                                 deafened: !!(v.selfDeaf || v.deaf),
                                                 speaking: !!SP.isSpeaking(v.userId),
-                                                game: act?.name || null
+                                                game: act?.name || null,
+                                                live: !!AS.getAnyStreamForUser(v.userId),
+                                                volume: v.userId === me ? 100 : ME.getLocalVolume(v.userId, "default"),
+                                                localMuted: v.userId !== me && !!ME.isLocalMute(v.userId, "default")
                                             };
                                         })
                                     };
+                                    break;
+                                }
+                                case "$lite_watch": {
+                                    const W = Vencord.Webpack, C = W.Common;
+                                    const AS = W.findStore("ApplicationStreamingStore");
+                                    const st = AS.getAnyStreamForUser(data.id);
+                                    if (!st) { result = { ok: false }; break; }
+                                    if (!window.__dcWatch) {
+                                        for (const id in W.cache) {
+                                            const e = W.cache[id]?.exports; if (!e || typeof e !== "object") continue;
+                                            for (const k in e) { let f; try { f = e[k]; } catch { continue; }
+                                                if (typeof f === "function" && /type:"STREAM_WATCH"/.test(Function.prototype.toString.call(f))) { window.__dcWatch = f; break; } }
+                                            if (window.__dcWatch) break;
+                                        }
+                                    }
+                                    if (!document.getElementById("dc-theater-css")) {
+                                        const css = document.createElement("style"); css.id = "dc-theater-css";
+                                        css.textContent = `
+.dc-notf { transform: none !important; contain: none !important; filter: none !important; }
+.dc-full { position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; max-width: none !important; max-height: none !important; z-index: 2147483000 !important; background: #000 !important; border-radius: 0 !important; margin: 0 !important; }
+.dc-full video { width: 100% !important; height: 100% !important; object-fit: contain !important; }
+body.dc-th [class*="layerContainer"] > * { display: none !important; }`;
+                                        document.head.appendChild(css);
+                                    }
+                                    // Theater mode: keep the watched stream full screen (Discord re-renders tiles) until no stream is watched.
+                                    clearInterval(window.__dcTheater);
+                                    window.__dcTheater = setInterval(() => {
+                                        const meId = C.UserStore.getCurrentUser()?.id;
+                                        const on = (AS.getAllActiveStreams() || []).some(x => x.ownerId !== meId);
+                                        const off = () => { document.body.classList.remove("dc-th"); document.querySelectorAll(".dc-full,.dc-notf").forEach(e => e.classList.remove("dc-full", "dc-notf")); };
+                                        if (!on) { off(); clearInterval(window.__dcTheater); return; }
+                                        const vids = [...document.querySelectorAll("video.media-engine-video")];
+                                        if (!vids.length) return;
+                                        const v = vids.sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0];
+                                        const tile = v.closest('[class*="videoContainer"]') || v.parentElement;
+                                        if (tile.classList.contains("dc-full")) return;
+                                        off();
+                                        tile.classList.add("dc-full");
+                                        for (let e = tile.parentElement; e && e !== document.body; e = e.parentElement) e.classList.add("dc-notf");
+                                        document.body.classList.add("dc-th");
+                                    }, 1000);
+                                    if (st.guildId) C.NavigationRouter.transitionTo(`/channels/${st.guildId}/${st.channelId}`);
+                                    else C.NavigationRouter.transitionTo(`/channels/@me/${st.channelId}`);
+                                    window.__dcWatch(st, { forceFocus: true });
+                                    result = { ok: true };
+                                    break;
+                                }
+                                case "$lite_unwatch": {
+                                    const W = Vencord.Webpack, C = W.Common, me = C.UserStore.getCurrentUser()?.id;
+                                    for (const x of W.findStore("ApplicationStreamingStore").getAllActiveStreams() || []) {
+                                        if (x.ownerId === me) continue;
+                                        const key = x.guildId ? `guild:${x.guildId}:${x.channelId}:${x.ownerId}` : `call:${x.channelId}:${x.ownerId}`;
+                                        C.FluxDispatcher.dispatch({ type: "STREAM_CLOSE", streamKey: key, canShowFeedback: false });
+                                    }
+                                    document.body.classList.remove("dc-th");
+                                    document.querySelectorAll(".dc-full,.dc-notf").forEach(e => e.classList.remove("dc-full", "dc-notf"));
+                                    result = { ok: true };
                                     break;
                                 }
                                 case "$lite_join":
@@ -370,6 +562,22 @@ window.Vencord.Plugins.plugins.Deckcord = {
 
                 FluxDispatcher.addInterceptor(e => {
                     if (e.type == "CHANNEL_SELECT") patchTypingField();
+                    // Incoming DM / group call: toast once per ring (Steam side, via the notification path).
+                    if ((e.type == "CALL_CREATE" || e.type == "CALL_UPDATE") && Array.isArray(e.ringing)) {
+                        try {
+                            const W = Vencord.Webpack, me = W.Common.UserStore.getCurrentUser()?.id;
+                            window.__dcRang ||= new Set();
+                            const key = e.channelId + ":" + (e.messageId || "");
+                            if (!e.ringing.includes(me)) window.__dcRang.delete(key);
+                            else if (!window.__dcRang.has(key) && W.findStore("SelectedChannelStore").getVoiceChannelId() !== e.channelId) {
+                                window.__dcRang.add(key);
+                                const ch = W.Common.ChannelStore.getChannel(e.channelId);
+                                const u = ch?.type === 1 ? W.Common.UserStore.getUser(ch.getRecipientId()) : null;
+                                const who = ch?.name || u?.globalName || u?.username || "Someone";
+                                window.DECKCORD_WS.send(JSON.stringify({ type: "RPC_NOTIFICATION_CREATE", title: "Incoming Discord call", body: `${who} is calling: open Discord in the menu to answer` }));
+                            }
+                        } catch (err) { console.error("Deckcord: call toast", err); }
+                    }
                     const shouldPass = [
                         "CONNECTION_OPEN",
                         "LOGOUT",

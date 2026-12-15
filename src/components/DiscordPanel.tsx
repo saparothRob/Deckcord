@@ -4,18 +4,26 @@ import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 import {
   FaChevronLeft, FaChevronRight, FaHashtag, FaVolumeUp, FaMicrophoneAlt, FaMicrophoneAltSlash,
   FaHeadphones, FaExternalLinkAlt, FaPaperPlane, FaDiscord, FaEllipsisH, FaGamepad,
+  FaDesktop, FaVolumeMute, FaPhone, FaPhoneSlash, FaUserFriends, FaMinus, FaPlus, FaPlay, FaAt,
 } from "react-icons/fa";
 import { useDeckcordState } from "../hooks/useDeckcordState";
 
 type Guild = { id: string; name: string; icon: string | null };
 type Member = { id: string; name: string; avatar: string | null };
-type TextChannel = { id: string; name: string };
+type TextChannel = { id: string; name: string; recipient?: string | null; dm?: boolean };
 type VoiceChannel = { id: string; name: string; users: Member[] };
 type Section = { id: string; name: string; text: TextChannel[]; voice: VoiceChannel[] };
 type Channels = { text: TextChannel[]; voice: VoiceChannel[]; sections?: Section[] };
 type Settings = { noise: boolean; echo: boolean; autoSens: boolean; alwaysOn: boolean };
 type Message = { id: string; author: string; content: string; time: string };
-type View = { level: "servers" } | { level: "channels"; guild: Guild } | { level: "text"; guild: Guild } | { level: "chat"; guild: Guild; channel: TextChannel } | { level: "settings"; back: View };
+type Friend = { id: string; name: string; avatar: string | null; status: string; game: string | null };
+type DM = { id: string; name: string; avatar: string | null; recipient: string | null; group: boolean };
+type Friends = { friends: Friend[]; dms: DM[] };
+type View = { level: "servers" } | { level: "friends" } | { level: "channels"; guild: Guild } | { level: "text"; guild: Guild } | { level: "chat"; guild: Guild; channel: TextChannel } | { level: "settings"; back: View };
+// Pseudo guild for DMs, so the chat view can be reused.
+const DM_GUILD: Guild = { id: "@me", name: "Direct messages", icon: null };
+const QUICK_REPLIES = ["brb", "gg", "on my way", "joining in 5", "can't talk, on controller"];
+const STATUS_COLOR: Record<string, string> = { online: "#23a55a", idle: "#f0b232", dnd: "#f23f43", streaming: "#593695" };
 
 const ACCENT = "#5865f2";
 const FOCUS = "#1f6feb";
@@ -109,8 +117,14 @@ const Toggle = ({ on }: { on: boolean }) => (
 const PTT_BUTTON = 33;
 let pttUnregister: (() => void) | null = null;
 
-type VoiceMember = { id: string; me: boolean; name: string; username: string; avatar: string | null; muted: boolean; deafened: boolean; speaking: boolean; game: string | null };
-type Voice = { connected: boolean; channel?: string; guild?: string; guild_icon?: string | null; members?: VoiceMember[] };
+type VoiceMember = { id: string; me: boolean; name: string; username: string; avatar: string | null; muted: boolean; deafened: boolean; speaking: boolean; game: string | null; live?: boolean; volume?: number; localMuted?: boolean };
+type WatchedStream = { id: string; name: string; volume: number; muted: boolean };
+type IncomingCall = { id: string; name: string; avatar: string | null };
+type Voice = {
+  connected: boolean; channel?: string; guild?: string; guild_icon?: string | null; members?: VoiceMember[];
+  watching?: string[]; streams?: WatchedStream[]; selfLive?: boolean; canGoLive?: boolean; incoming?: IncomingCall[];
+};
+type Ok = { ok?: boolean; error?: string };
 
 const IconButton = ({ onClick, children, active }: { onClick: () => void; children: ReactNode; active?: boolean }) => (
   <DialogButton
@@ -122,7 +136,57 @@ const IconButton = ({ onClick, children, active }: { onClick: () => void; childr
   </DialogButton>
 );
 
+const SmallPill = ({ onClick, children, bg, grow }: { onClick: () => void; children: ReactNode; bg?: string; grow?: boolean }) => (
+  <DialogButton
+    className="dc-pill"
+    onClick={onClick}
+    style={{ minWidth: 0, width: grow ? "auto" : undefined, flex: grow ? 1 : undefined, height: "40px", padding: "0 12px", borderRadius: "20px", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", fontSize: "15px", fontWeight: 700, background: bg ?? "rgba(255,255,255,0.12)", color: "#fff", border: "none" }}
+  >
+    {children}
+  </DialogButton>
+);
+
+const clampVol = (v: number) => Math.max(0, Math.min(200, Math.round(v / 10) * 10));
+
+// Volume -/+ (0-200 %, steps of 10) and a local mute toggle. Used for watched streams and call members.
+const VolumeControls = ({ volume, muted, onVolume, onMute, lead }: { volume: number; muted: boolean; onVolume: (v: number) => void; onMute: () => void; lead?: ReactNode }) => (
+  <Focusable flow-children="horizontal" style={{ display: "flex", alignItems: "center", gap: "8px", padding: "6px 4px" }}>
+    {lead}
+    <SmallPill onClick={() => onVolume(clampVol(volume - 10))}><FaMinus /></SmallPill>
+    <span style={{ minWidth: "52px", textAlign: "center", fontSize: "15px", fontWeight: 700, color: muted ? "#ff6b6e" : TEXT }}>{muted ? "Muted" : `${Math.round(volume)}%`}</span>
+    <SmallPill onClick={() => onVolume(clampVol(volume + 10))}><FaPlus /></SmallPill>
+    <SmallPill onClick={onMute} bg={muted ? RED : undefined}>{muted ? <FaVolumeMute /> : <FaVolumeUp />}</SmallPill>
+  </Focusable>
+);
+
+const IncomingCalls = ({ calls }: { calls: IncomingCall[] }) => (
+  <>
+    {calls.map((c) => (
+      <div key={c.id} style={{ ...cardStyle, padding: "12px 12px 10px", boxShadow: "0 0 0 2px #23a55a, 0 8px 24px rgba(0,0,0,0.45)" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "10px" }}>
+          <Avatar src={c.avatar} name={c.name} size={36} />
+          <div style={{ minWidth: 0 }}>
+            <div style={{ ...ellipsis, fontSize: "17px", fontWeight: 700 }}>{c.name}</div>
+            <div style={{ fontSize: "13px", color: SUB }}>Incoming call…</div>
+          </div>
+        </div>
+        <Focusable flow-children="horizontal" style={{ display: "flex", gap: "10px" }}>
+          <SmallPill grow bg="#23a55a" onClick={() => call("lite_answer", c.id, true)}><FaPhone /> Accept</SmallPill>
+          <SmallPill grow bg={RED} onClick={() => call("lite_answer", c.id, false)}><FaPhoneSlash /> Decline</SmallPill>
+        </Focusable>
+      </div>
+    ))}
+  </>
+);
+
+const goLive = async (start: boolean) => {
+  if (start) toaster.toast({ title: "Discord", body: "Starting your stream…" });
+  const r = await call<[boolean], Ok>("lite_golive", start).catch((e) => ({ ok: false, error: String(e) }) as Ok);
+  if (r && r.ok === false) toaster.toast({ title: "Go Live failed", body: r.error || "Unknown error" });
+};
+
 const VoiceCard = ({ voice, me, onMore, compact }: { voice: Voice; me: any; onMore: () => void; compact?: boolean }) => {
+  const [openMember, setOpenMember] = useState<string | null>(null);
   if (!voice.connected) return null;
   const members = voice.members || [];
   const self = members.find((m) => m.me);
@@ -153,6 +217,7 @@ const VoiceCard = ({ voice, me, onMore, compact }: { voice: Voice; me: any; onMo
       <Focusable style={{ display: "flex", justifyContent: "center", gap: "12px", margin: "14px 0 10px" }} flow-children="horizontal">
         <IconButton active={muted} onClick={() => call("toggle_mute")}>{muted ? <FaMicrophoneAltSlash /> : <FaMicrophoneAlt />}</IconButton>
         <IconButton active={deafened} onClick={() => call("toggle_deafen")}><FaHeadphones /></IconButton>
+        {voice.canGoLive !== false && <IconButton active={!!voice.selfLive} onClick={() => goLive(!voice.selfLive)}><FaDesktop /></IconButton>}
         <IconButton onClick={onMore}><FaEllipsisH /></IconButton>
       </Focusable>
 
@@ -167,8 +232,30 @@ const VoiceCard = ({ voice, me, onMore, compact }: { voice: Voice; me: any; onMo
       </div>
 
       {!compact && <div style={{ ...label, margin: "12px 0 2px" }}>Members: {members.length}</div>}
+      {voice.selfLive && (
+        <div style={{ display: "flex", justifyContent: "center", marginTop: "10px" }}>
+          <SmallPill bg={RED} onClick={() => goLive(false)}><FaDesktop /> Stop streaming</SmallPill>
+        </div>
+      )}
+      {!compact && (voice.watching?.length ?? 0) > 0 && (
+        <div style={{ marginTop: "10px", padding: "8px 6px", borderRadius: "12px", background: "rgba(255,255,255,0.06)" }}>
+          {(voice.streams ?? []).map((st) => (
+            <div key={st.id}>
+              <div style={{ ...ellipsis, fontSize: "14px", color: SUB, padding: "0 4px" }}><FaPlay style={{ marginRight: "6px", fontSize: "11px" }} />Watching {st.name} · stream volume</div>
+              <VolumeControls volume={st.volume} muted={st.muted}
+                onVolume={(v) => call("lite_volume", st.id, v, "stream")}
+                onMute={() => call("lite_localmute", st.id, "stream")} />
+            </div>
+          ))}
+          <DialogButton className="dc-pill" style={{ marginTop: "4px", width: "100%", minWidth: 0, background: "rgba(255,255,255,0.12)", color: "#fff", fontWeight: 700 }}
+            onClick={() => call("lite_unwatch")}>Stop watching</DialogButton>
+        </div>
+      )}
       {!compact && members.map((m, i) => (
-        <div key={m.id} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "5px 0", borderTop: i ? "1px solid rgba(255,255,255,0.1)" : "none" }}>
+        <div key={m.id} style={{ borderTop: i ? "1px solid rgba(255,255,255,0.1)" : "none" }}>
+        <Focusable className={!m.me ? "dc-row" : undefined} noFocusRing
+          onActivate={!m.me ? () => setOpenMember(openMember === m.id ? null : m.id) : undefined}
+          style={{ display: "flex", alignItems: "center", gap: "10px", padding: "5px 4px", borderRadius: "8px" }}>
           <div style={{ borderRadius: "50%", padding: "2px", boxShadow: m.speaking ? "0 0 0 2px #4c8dff, 0 0 10px rgba(76,141,255,0.7)" : "none", transition: "box-shadow 120ms" }}>
             <Avatar src={m.avatar} name={m.name} size={32} />
           </div>
@@ -176,7 +263,16 @@ const VoiceCard = ({ voice, me, onMore, compact }: { voice: Voice; me: any; onMo
                         <div style={{ ...ellipsis, fontSize: "17px", fontWeight: 500 }}>{m.name}</div>
             {m.game && <div style={{ ...ellipsis, fontSize: "13px", color: SUB }}><FaGamepad style={{ marginRight: "6px" }} />{m.game}</div>}
           </div>
+          {m.live && <span className="dc-live" style={{ background: "#da373c", color: "#fff", fontSize: "11px", fontWeight: 800, borderRadius: "4px", padding: "2px 6px", flexShrink: 0 }}>{m.me ? "LIVE" : "▶ WATCH"}</span>}
+          {!m.me && m.localMuted && <FaVolumeMute style={{ color: "#ff6b6e", flexShrink: 0 }} />}
           {m.deafened ? <FaHeadphones style={{ color: "#ff6b6e", flexShrink: 0 }} /> : m.muted ? <FaMicrophoneAltSlash style={{ color: "#ff6b6e", flexShrink: 0 }} /> : null}
+        </Focusable>
+        {!m.me && openMember === m.id && (
+          <VolumeControls volume={m.volume ?? 100} muted={!!m.localMuted}
+            onVolume={(v) => call("lite_volume", m.id, v, "default")}
+            onMute={() => call("lite_localmute", m.id, "default")}
+            lead={m.live ? <SmallPill bg={RED} onClick={async () => { await call("lite_watch", m.id); Router.Navigate("/discord"); setTimeout(() => (window as any).DFL?.Router?.WindowStore?.GamepadUIMainWindowInstance?.MenuStore?.CloseSideMenus?.(), 150); }}><FaPlay /> Watch</SmallPill> : undefined} />
+        )}
         </div>
       ))}
     </div>
@@ -206,6 +302,7 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
   const [browsing, setBrowsing] = useState(false);
   const [guilds, setGuilds] = useState<Guild[]>([]);
   const [channels, setChannels] = useState<Channels | null>(null);
+  const [friends, setFriends] = useState<Friends | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const end = useRef<HTMLDivElement>(null);
@@ -232,10 +329,11 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
   useEffect(() => {
     if (autoFocus || prevLevel.current === view.level) return;
     if ((view.level === "channels" || view.level === "text") && !channels) return;
+    if (view.level === "friends" && !friends) return;
     prevLevel.current = view.level;
     const t = setTimeout(() => focusKeepTop(rootRef.current?.querySelector(".dc-pref") as HTMLElement | null), 60);
     return () => clearTimeout(t);
-  }, [autoFocus, view.level, !!channels]);
+  }, [autoFocus, view.level, !!channels, !!friends]);
   const [ptt, setPtt] = useState(!!pttUnregister);
   const togglePtt = () => {
     const next = !ptt;
@@ -274,6 +372,41 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
     return () => clearInterval(t);
   }, [guildId]);
 
+  useEffect(() => {
+    if (view.level !== "friends") return;
+    const load = () => call<[], Friends>("lite_friends").then((f) => f && Array.isArray(f.friends) && setFriends(f)).catch(() => {});
+    load();
+    const t = setInterval(load, 10000);
+    return () => clearInterval(t);
+  }, [view.level]);
+
+  // Incoming DM/group call: toast once per call when it starts ringing (the panel also shows Accept/Decline).
+  const rung = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const ids = new Set((voice.incoming ?? []).map((c) => c.id));
+    for (const c of voice.incoming ?? []) if (!rung.current.has(c.id)) toaster.toast({ title: "Incoming Discord call", body: `${c.name} is calling` });
+    rung.current = ids;
+  }, [(voice.incoming ?? []).map((c) => c.id).join()]);
+
+  const openDM = async (f: Friend) => {
+    const r = await call<[string], { id?: string }>("lite_dm", f.id).catch(() => null);
+    if (r?.id) setView({ level: "chat", guild: DM_GUILD, channel: { id: r.id, name: f.name, recipient: f.id, dm: true } });
+    else toaster.toast({ title: "Discord", body: `Couldn't open a DM with ${f.name}` });
+  };
+  const callDM = async (c: TextChannel) => {
+    await call("lite_call", c.id);
+    setBrowsing(false);
+    setView({ level: "servers" });
+    toaster.toast({ title: "Discord", body: `Calling ${c.name}…` });
+  };
+  const sendQuick = async (text: string) => {
+    if (view.level !== "chat") return;
+    await call("lite_send", view.channel.id, text);
+    toaster.toast({ title: `Sent to ${view.channel.dm ? "@" : "#"}${view.channel.name}`, body: text });
+    const m = await call<[string], Message[]>("lite_messages", view.channel.id);
+    if (Array.isArray(m)) setMessages(m.slice(-15));
+  };
+
   const chatId = view.level === "chat" ? view.channel.id : null;
   useEffect(() => {
     if (!chatId) return;
@@ -287,7 +420,8 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
   useEffect(() => end.current?.scrollIntoView({ block: "end" }), [messages.length]);
 
   const up = () => {
-    if (view.level === "chat") setView({ level: "text", guild: view.guild });
+    if (view.level === "chat") setView(view.guild.id === DM_GUILD.id ? { level: "friends" } : { level: "text", guild: view.guild });
+    else if (view.level === "friends") setView({ level: "servers" });
     else if (view.level === "text") setView({ level: "channels", guild: view.guild });
     else if (view.level === "channels") setView({ level: "servers" });
     else if (view.level === "settings") setView(view.back);
@@ -388,6 +522,7 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
       onCancelActionDescription={view.level !== "servers" || (voice.connected && browsing) || onExit ? "Back" : undefined}
     >
       <style>{FOCUS_CSS}</style>
+      <IncomingCalls calls={voice.incoming ?? []} />
       <VoiceCard voice={voice} me={state?.me} onMore={openSettings} compact={!inCall} />
 
       {inCall && (
@@ -400,6 +535,7 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
       {!inCall && view.level === "servers" && (
         <Card title="Discord" icon={<DiscordBadge />}>
           {voice.connected && browsing ? <Row icon={<FaChevronLeft style={ico()} />} title="Back to call" onClick={() => setBrowsing(false)} /> : onExit && <Row icon={<FaChevronLeft style={ico()} />} title="Back to menu" onClick={onExit} />}
+          <Row icon={<FaUserFriends style={ico(ICON, "19px")} />} title="Friends" subtitle="Online friends and DMs" trailing={<FaChevronRight style={ico(MUTED_ICON, "15px")} />} onClick={() => setView({ level: "friends" })} />
           <div style={label}>{voice.connected ? "Switch channel" : "Servers"}</div>
           {guilds.map((g, i) => (
             <div key={g.id}>
@@ -414,6 +550,51 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
               />
             </div>
           ))}
+        </Card>
+      )}
+
+      {!inCall && view.level === "friends" && (
+        <Card>
+          <Row icon={<FaChevronLeft style={ico()} />} title="Friends" subtitle="Back to servers" onClick={up} />
+          {!friends && <div style={{ color: SUB, fontSize: "15px", padding: "12px" }}>Loading…</div>}
+          {friends && (
+            <>
+              <div style={label}>Online · {friends.friends.length}</div>
+              {friends.friends.length === 0 && <div style={{ color: SUB, fontSize: "15px", padding: "4px 12px 8px" }}>No friends online</div>}
+              {friends.friends.map((f, i) => (
+                <div key={f.id}>
+                  {i > 0 && <Divider />}
+                  <Row
+                    icon={
+                      <div style={{ position: "relative", flexShrink: 0 }}>
+                        <Avatar src={f.avatar} name={f.name} size={34} />
+                        <div style={{ position: "absolute", right: -2, bottom: -2, width: 12, height: 12, borderRadius: "50%", background: STATUS_COLOR[f.status] ?? "#80848e", border: "2px solid #202227" }} />
+                      </div>
+                    }
+                    title={f.name}
+                    subtitle={f.game ? <><FaGamepad style={{ marginRight: "6px" }} />{f.game}</> : f.status === "dnd" ? "Do not disturb" : f.status === "idle" ? "Idle" : "Online"}
+                    preferred={i === 0}
+                    trailing={<FaChevronRight style={ico(MUTED_ICON, "15px")} />}
+                    onClick={() => openDM(f)}
+                  />
+                </div>
+              ))}
+              <div style={label}>Direct messages</div>
+              {friends.dms.map((d, i) => (
+                <div key={d.id}>
+                  {i > 0 && <Divider />}
+                  <Row
+                    icon={d.avatar ? <Avatar src={d.avatar} name={d.name} size={34} /> : d.group ? <FaUserFriends style={ico(ICON, "20px")} /> : <FaAt style={ico(ICON, "18px")} />}
+                    title={d.name}
+                    subtitle={d.group ? "Group DM" : undefined}
+                    preferred={friends.friends.length === 0 && i === 0}
+                    trailing={<FaChevronRight style={ico(MUTED_ICON, "15px")} />}
+                    onClick={() => setView({ level: "chat", guild: DM_GUILD, channel: { id: d.id, name: d.name, recipient: d.recipient, dm: true } })}
+                  />
+                </div>
+              ))}
+            </>
+          )}
         </Card>
       )}
 
@@ -516,7 +697,12 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
 
       {!inCall && view.level === "chat" && (
         <Card>
-          <Row icon={<FaChevronLeft style={ico()} />} title={`#${view.channel.name}`} subtitle={view.guild.name} onClick={up} />
+          <Row icon={<FaChevronLeft style={ico()} />} title={view.channel.dm ? `@${view.channel.name}` : `#${view.channel.name}`} subtitle={view.channel.dm ? "Back to friends" : view.guild.name} onClick={up} />
+          {view.channel.dm && (
+            <div style={{ display: "flex", justifyContent: "center", padding: "4px 0 6px" }}>
+              <SmallPill bg="#23a55a" onClick={() => callDM(view.channel)}><FaPhone /> Call</SmallPill>
+            </div>
+          )}
           <div style={{ display: "flex", flexDirection: "column", gap: "12px", padding: "10px 12px", maxHeight: "50vh", overflowY: "auto" }}>
             {messages.length === 0 && <div style={{ color: SUB, fontSize: "15px" }}>Loading…</div>}
             {messages.map((m) => (
@@ -530,8 +716,16 @@ export const DiscordPanel = ({ onExit, autoFocus }: { onExit?: () => void; autoF
             ))}
             <div ref={end} />
           </div>
+          <div style={{ ...label, margin: "4px 10px 2px" }}>Quick replies</div>
+          {[0, 2, 4].map((start) => (
+            <Focusable key={start} flow-children="horizontal" style={{ display: "flex", gap: "8px", padding: "4px 8px" }}>
+              {QUICK_REPLIES.slice(start, start + 2).map((q) => (
+                <SmallPill key={q} grow onClick={() => sendQuick(q)}>{q}</SmallPill>
+              ))}
+            </Focusable>
+          ))}
           <div style={{ padding: "0 8px" }}>
-            <TextField value={draft} onChange={(e: any) => setDraft(e.target.value)} label={`Message #${view.channel.name}`} />
+            <TextField value={draft} onChange={(e: any) => setDraft(e.target.value)} label={`Message ${view.channel.dm ? "@" : "#"}${view.channel.name}`} />
           </div>
           <div style={{ display: "flex", justifyContent: "center", padding: "10px 0 4px" }}>
             <DialogButton className="dc-pill" style={{ width: "86%", minWidth: 0, height: "48px", borderRadius: "24px", background: FOCUS, color: "#fff", fontSize: "17px", fontWeight: 700, border: "none", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }} onClick={send}>

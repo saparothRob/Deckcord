@@ -36,7 +36,7 @@ async def stream_watcher(stream, is_err=False):
         if not line.strip():
             continue
         if is_err:
-            logger.debug("ERROR: " + line)
+            logger.info("webrtc: " + line.rstrip())  # bc250: surface screen-capture server errors
         else:
             logger.debug(line)
 
@@ -141,6 +141,35 @@ class Plugin:
             await asyncio.sleep(2)
 
     @classmethod
+    async def _battery_loop(cls):
+        """DualSense battery: toast when a discharging controller drops below 20 % and again below 10 %."""
+        import glob, asyncio
+        warned = {}  # device -> lowest threshold already announced
+        while True:
+            try:
+                for dev in glob.glob("/sys/class/power_supply/ps-controller-battery-*"):
+                    try:
+                        cap = int(open(dev + "/capacity").read().strip())
+                        status = open(dev + "/status").read().strip()
+                    except Exception:
+                        continue
+                    if status != "Discharging" or cap >= 25:
+                        warned.pop(dev, None)  # charging / recharged: arm the warnings again
+                        continue
+                    for limit in (20, 10):
+                        if cap < limit and warned.get(dev, 101) > limit:
+                            warned[dev] = limit
+                            logger.info(f"battery: {dev} at {cap}%")
+                            await cls.evt_handler.notification_queue.put({
+                                "title": "Controller battery low" if limit == 20 else "Controller battery critical",
+                                "body": f"Controller battery {cap}%",
+                            })
+                            break
+            except Exception as e:
+                logger.warning(f"battery loop: {e!r}")
+            await asyncio.sleep(60)
+
+    @classmethod
     async def _main(cls):
         logger.info("Starting Deckcord backend")
         while True:  # bc250: Steam may not be ready yet at boot; retry instead of dying
@@ -152,6 +181,7 @@ class Plugin:
                 await __import__("asyncio").sleep(3)
         logger.info("Discord initialized")
         create_task(cls._mute_button_loop())
+        create_task(cls._battery_loop())
 
         cls.server.add_routes(
             [
@@ -184,6 +214,8 @@ class Plugin:
                 "XDG_RUNTIME_DIR": "/run/user/1000",
                 "XDG_DATA_DIRS": "/home/deck/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share:/usr/local/share:/usr/share",
                 "LIBVA_DRIVER_NAME": "radeonsi",
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(Path.home()),
             },
             stdout=PIPE,
             stderr=PIPE,
@@ -214,11 +246,12 @@ class Plugin:
         async for notification in cls.evt_handler.yield_notification():
             logger.info("Dispatching notification")
             payload = dumps(
-                {"title": notification["title"], "body": notification["body"]}
+                {"title": str(notification.get("title", "")), "body": str(notification.get("body", ""))}
             )
             await cls.shared_js_tab.ensure_open()
+            # JSON is a valid JS literal; avoids breaking on quotes in names/messages.
             await cls.shared_js_tab.evaluate(
-                f"window.DECKCORD.dispatchNotification(JSON.parse('{payload}'));"
+                f"window.DECKCORD.dispatchNotification({payload});"
             )
 
     @classmethod
@@ -293,6 +326,14 @@ class Plugin:
         return await cls.evt_handler.api.lite("$lite_voice")
 
     @classmethod
+    async def lite_watch(cls, user_id):
+        return await cls.evt_handler.api.lite("$lite_watch", user_id)
+
+    @classmethod
+    async def lite_unwatch(cls):
+        return await cls.evt_handler.api.lite("$lite_unwatch")
+
+    @classmethod
     async def lite_join(cls, channel_id):
         return await cls.evt_handler.api.lite("$lite_join", channel_id)
 
@@ -311,6 +352,34 @@ class Plugin:
     @classmethod
     async def lite_setting(cls, name, value):
         return await cls.evt_handler.api.lite("$lite_setting", name, value=value)
+
+    @classmethod
+    async def lite_golive(cls, start):
+        return await cls.evt_handler.api.lite("$lite_golive", value=bool(start))
+
+    @classmethod
+    async def lite_volume(cls, user_id, volume, context="default"):
+        return await cls.evt_handler.api.lite("$lite_volume", user_id, value=volume, context=context)
+
+    @classmethod
+    async def lite_localmute(cls, user_id, context="default"):
+        return await cls.evt_handler.api.lite("$lite_localmute", user_id, context=context)
+
+    @classmethod
+    async def lite_friends(cls):
+        return await cls.evt_handler.api.lite("$lite_friends")
+
+    @classmethod
+    async def lite_dm(cls, user_id):
+        return await cls.evt_handler.api.lite("$lite_dm", user_id)
+
+    @classmethod
+    async def lite_call(cls, channel_id):
+        return await cls.evt_handler.api.lite("$lite_call", channel_id)
+
+    @classmethod
+    async def lite_answer(cls, channel_id, accept):
+        return await cls.evt_handler.api.lite("$lite_answer", channel_id, value=bool(accept))
 
     @classmethod
     async def go_live(cls):
